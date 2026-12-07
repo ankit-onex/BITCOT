@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Serverless GraphQL Platform on AWS: DevOps Assessment</title>
+<style>
+  :root { --ink:#16191F; --muted:#545B64; --navy:#232F3E; --orange:#ED7100; --purple:#8C4FFF; --blue:#3B48CC; --red:#DD344C; --green:#2E7D32; --bg:#FAFAFA; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:#0f141b; font-family: Inter, "Segoe UI", Helvetica, Arial, sans-serif; color:var(--ink); }
+  .deck { height:100%; display:flex; align-items:center; justify-content:center; }
+  section { display:none; width:min(96vw, calc(96vh * 16 / 9)); aspect-ratio:16/9; background:var(--bg); border-radius:10px; padding:3.2% 4%; position:relative; overflow:hidden; }
+  section.active { display:flex; flex-direction:column; }
+  h1 { font-size:2.6vw; margin:0 0 .4em; } h2 { font-size:1.9vw; margin:0 0 .6em; border-left:.35vw solid var(--orange); padding-left:.6em; }
+  p, li, td, th { font-size:1.15vw; line-height:1.45; } .muted { color:var(--muted); }
+  ul { margin:.2em 0; padding-left:1.2em; } li { margin:.25em 0; }
+  .cols { display:grid; grid-template-columns:repeat(var(--n,2), 1fr); gap:1.6vw; flex:1; }
+  .card { background:#fff; border:1px solid #e3e6ea; border-left:.4vw solid var(--c, var(--navy)); border-radius:8px; padding:1vw 1.2vw; }
+  .card h3 { margin:0 0 .4em; font-size:1.3vw; }
+  .title { background:linear-gradient(135deg, var(--navy) 0%, #0b2545 100%); color:#fff; justify-content:center; }
+  .title h1 { font-size:3.6vw; } .title p { font-size:1.5vw; color:#cfd6df; }
+  .pill { display:inline-block; background:rgba(255,255,255,.12); color:#fff; border-radius:999px; padding:.25em .9em; margin:.25em .3em 0 0; font-size:1.05vw; }
+  .flow { display:flex; gap:.6vw; align-items:stretch; flex-wrap:nowrap; margin-top:.6vw; }
+  .step { flex:1; background:#fff; border:1px solid #e3e6ea; border-top:.35vw solid var(--c, var(--navy)); border-radius:8px; padding:.7vw; font-size:1vw; }
+  .step b { display:block; font-size:1.1vw; margin-bottom:.3em; }
+  .arrow { align-self:center; color:var(--muted); font-size:1.6vw; }
+  table { border-collapse:collapse; width:100%; } th, td { text-align:left; padding:.35em .6em; border-bottom:1px solid #e3e6ea; } th { background:#eef1f4; }
+  img.diagram { width:100%; height:100%; object-fit:contain; flex:1; min-height:0; }
+  .footer { position:absolute; bottom:1.4%; right:2.4%; font-size:.9vw; color:var(--muted); }
+  code { background:#eef1f4; padding:.05em .35em; border-radius:4px; font-size:.95em; }
+  .hint { position:fixed; bottom:8px; left:12px; color:#8a96a3; font-size:12px; }
+</style>
+</head>
+<body>
+<div class="deck">
+
+<section class="title active">
+  <h1>Serverless GraphQL Platform on AWS</h1>
+  <p>Mid-level DevOps assessment · Ankit</p>
+  <div>
+    <span class="pill">React · S3 + CloudFront</span><span class="pill">API Gateway + Lambda (TS)</span>
+    <span class="pill">Private Apollo on ECS Fargate</span><span class="pill">RDS PostgreSQL + Proxy</span>
+    <span class="pill">Terraform + Serverless Framework</span><span class="pill">GitHub Actions (OIDC)</span>
+    <span class="pill">CloudWatch · Secrets Manager</span>
+  </div>
+</section>
+
+<section>
+  <h2>Architecture</h2>
+  <img class="diagram" src="../diagrams/architecture.svg" alt="Architecture diagram" />
+</section>
+
+<section>
+  <h2>Request flows</h2>
+  <div class="cols" style="--n:1; gap:1vw">
+    <div class="card" style="--c:var(--green)"><h3>Page load</h3>
+      Browser → <b>CloudFront</b> (HTTPS, edge cache, security headers) → <b>private S3</b> via Origin Access Control</div>
+    <div class="card" style="--c:var(--orange)"><h3>Query / mutation</h3>
+      Browser → <b>API GW HTTP API</b> (throttling, CORS) → <b>graphqlGateway λ</b> (validate, + internal key from Secrets Manager) → <b>internal ALB</b> → <b>Apollo on Fargate</b> → <b>RDS Proxy</b> → <b>RDS</b></div>
+    <div class="card" style="--c:var(--purple)"><h3>Subscription (taskChanged)</h3>
+      Browser ⇄ <b>API GW WebSocket</b> → wsConnect / wsMessage λ store subscriptions in RDS · after each mutation Fargate <b>async-invokes publisher λ</b> → reads subscribers → <code>PostToConnection</code></div>
+    <div class="card" style="--c:var(--blue)"><h3>Migrations</h3>
+      GitHub Actions → <code>aws lambda invoke migrate</code>: runs <b>inside the VPC</b>, transactional, advisory-locked, idempotent</div>
+  </div>
+</section>
+
+<section>
+  <h2>Key decision: Lambda edge + private Fargate core</h2>
+  <div class="cols" style="--n:3">
+    <div class="card" style="--c:var(--green)"><h3>Why</h3><ul>
+      <li>Fargate core is <b>never internet-facing</b></li>
+      <li>Edge scales instantly; throttling/CORS/TLS managed</li>
+      <li>Core keeps a warm DB pool, no cold starts</li>
+      <li>Schema & logic in one place</li></ul></div>
+    <div class="card" style="--c:var(--orange)"><h3>Trade-offs</h3><ul>
+      <li>+1 hop ≈ 5–15 ms</li>
+      <li>Two deploy tools (Terraform + Serverless) joined by an <b>SSM hand-over contract</b></li>
+      <li>NAT + ALB + Proxy fixed cost (≈ $4/day dev)</li></ul></div>
+    <div class="card" style="--c:var(--blue)"><h3>Alternatives considered</h3><ul>
+      <li>AppSync + Lambda resolvers</li>
+      <li>Apollo inside Lambda only</li>
+      <li>Public ALB → Fargate</li>
+      <li>DynamoDB for WS connections</li></ul>
+      <p class="muted">→ docs/13-design-decisions.md</p></div>
+  </div>
+</section>
+
+<section>
+  <h2>Implementation</h2>
+  <div class="cols" style="--n:4">
+    <div class="card" style="--c:var(--green)"><h3>frontend/</h3><ul><li>React 19 Kanban board, drag &amp; drop</li><li>Search, filters, stats, dark mode</li><li>Live status bar + WebSocket updates</li><li>Hashed, immutable assets</li></ul></div>
+    <div class="card" style="--c:var(--orange)"><h3>backend/</h3><ul><li>Serverless v4, esbuild, arm64</li><li>6 TypeScript Lambdas</li><li>IDs/ARNs from SSM</li><li>DLQ, X-Ray, throttling</li></ul></div>
+    <div class="card" style="--c:var(--orange)"><h3>graphql-server/</h3><ul><li>Apollo 5 + Express 5</li><li>/health, timing-safe key auth</li><li>Rotation-safe DB password</li><li>Non-root, read-only FS</li></ul></div>
+    <div class="card" style="--c:var(--purple)"><h3>infra/</h3><ul><li>Terraform, file per concern</li><li>3-tier VPC, SG chaining</li><li>RDS + Proxy, ECS, ALB, CF</li><li>OIDC roles, ~30 alarms</li></ul></div>
+  </div>
+  <p class="muted">Validation: 34 unit tests · docker-compose e2e on real Postgres · terraform validate + plan (dev 146 / prod 157 resources, 0 errors)</p>
+</section>
+
+<section>
+  <h2>CI/CD: GitHub Actions</h2>
+  <div class="flow">
+    <div class="step"><b>CI (every PR)</b>tsc · vitest · compose e2e · npm audit · Trivy · tf fmt/validate · Checkov · PR plan (read-only role)</div><div class="arrow">→</div>
+    <div class="step" style="--c:var(--purple)"><b>Terraform</b>plan → apply only if changed</div><div class="arrow">→</div>
+    <div class="step" style="--c:var(--orange)"><b>Lambda</b>serverless deploy (prev timestamp recorded)</div><div class="arrow">→</div>
+    <div class="step" style="--c:var(--blue)"><b>Migrate</b>invoke λ in VPC</div><div class="arrow">→</div>
+    <div class="step" style="--c:var(--orange)"><b>ECS</b>arm64 image :sha → render TD → rolling</div><div class="arrow">→</div>
+    <div class="step" style="--c:var(--green)"><b>Smoke</b>public API → … → RDS</div><div class="arrow">→</div>
+    <div class="step" style="--c:var(--green)"><b>Frontend</b>S3 sync + invalidate index.html</div>
+  </div>
+  <div class="cols" style="--n:3; margin-top:1.4vw; flex:0">
+    <div class="card"><h3>Triggers</h3>PR → CI · <code>main</code> → dev · tag <code>v*</code> → prod · manual rollback / destroy</div>
+    <div class="card" style="--c:var(--red)"><h3>Auth</h3>GitHub <b>OIDC</b> → STS, trust pinned to repo + <b>environment</b>. No AWS keys in GitHub</div>
+    <div class="card" style="--c:var(--green)"><h3>Gates</h3>CI must pass · prod needs reviewer approval · one deploy per env at a time</div>
+  </div>
+</section>
+
+<section>
+  <h2>Rollback strategy</h2>
+  <table>
+    <tr><th>Layer</th><th>Trigger</th><th>Action</th></tr>
+    <tr><td>CloudFormation</td><td>Serverless stack update fails</td><td>Stack auto-rollback</td></tr>
+    <tr><td>ECS circuit breaker</td><td>New tasks never healthy</td><td>Previous task definition</td></tr>
+    <tr><td>ECS deployment alarm</td><td><code>alb-target-5xx</code> during deploy</td><td>Previous task definition</td></tr>
+    <tr><td>Pipeline (<code>if: failure()</code>)</td><td>Migration / verification / smoke test fails</td><td>Frontend re-sync <code>releases/PREV</code> · ECS → PREV_TASK_DEF · <code>serverless rollback --timestamp PREV</code></td></tr>
+    <tr><td>Manual workflow</td><td>Bug found later</td><td>Any component, previous or chosen version</td></tr>
+  </table>
+  <p><b>DB:</b> never rolled back. Migrations are expand/contract, so old code always works with the new schema (a test blocks <code>DROP</code>).</p>
+</section>
+
+<section>
+  <h2>Monitoring & alerting (CloudWatch → SNS)</h2>
+  <div class="cols" style="--n:4">
+    <div class="card" style="--c:var(--orange)"><h3>Lambda</h3><ul><li>Errors ×6</li><li>Throttles ×6</li><li>Gateway p95 duration</li><li>Invocation spike</li></ul></div>
+    <div class="card" style="--c:var(--purple)"><h3>API GW / SQS</h3><ul><li>HTTP API 5xx</li><li>HTTP API p95 latency</li><li>Publisher DLQ not empty</li></ul></div>
+    <div class="card" style="--c:var(--orange)"><h3>ECS / ALB</h3><ul><li>CPU, memory</li><li>No running tasks</li><li>Unhealthy targets</li><li>Target 5xx → <b>auto-rollback</b></li><li>p95 latency, log errors</li></ul></div>
+    <div class="card" style="--c:var(--blue)"><h3>RDS</h3><ul><li>CPU</li><li><b>DB connections</b></li><li>Free storage, memory</li><li>Read latency, replica lag</li></ul></div>
+  </div>
+  <p class="muted">Plus: dashboard as code · Container Insights · X-Ray · structured JSON logs + metric filter · RDS slow-query logs · VPC Flow Logs</p>
+</section>
+
+<section>
+  <h2>Security & IAM</h2>
+  <div class="cols" style="--n:3">
+    <div class="card" style="--c:var(--red)"><h3>Identity</h3><ul><li>3 CI roles: deploy (least-priv) · tf-plan (read-only, PRs) · tf-apply (boundary)</li><li>Separate ECS execution vs task role</li><li>Lambda role scoped to secret ARNs + its WS API</li></ul></div>
+    <div class="card" style="--c:var(--red)"><h3>Secrets</h3><ul><li>DB password generated & <b>rotated by RDS</b></li><li>Fetched per connection, so rotation-safe</li><li>Only ARNs in env/SSM/task defs</li><li>Nothing in GitHub but a Serverless key</li></ul></div>
+    <div class="card" style="--c:var(--red)"><h3>Network & data</h3><ul><li>No public IPs: internal ALB, isolated DB subnets</li><li>SG chaining + internal API key</li><li>TLS everywhere, force_ssl</li><li>KMS/SSE at rest · Trivy · non-root container</li></ul></div>
+  </div>
+</section>
+
+<section>
+  <h2>Scaling strategy</h2>
+  <div class="cols" style="--n:3">
+    <div class="card" style="--c:var(--orange)"><h3>Lambda</h3><ul><li>On-demand concurrency</li><li>Reserved 200 (prod) = blast-radius cap</li><li>Provisioned 2–20, auto-scaled at 70 % utilisation</li><li>API GW throttle 100 rps / 200 burst</li></ul></div>
+    <div class="card" style="--c:var(--orange)"><h3>ECS Fargate</h3><ul><li>Target tracking CPU 60 %</li><li>+ 500 req / task / min</li><li>1–3 dev · 2–10 prod</li><li>On-demand base + Fargate Spot</li></ul></div>
+    <div class="card" style="--c:var(--blue)"><h3>RDS</h3><ul><li>RDS Proxy pooling</li><li>Storage autoscaling 20 → 100 GiB</li><li>Read replicas, Multi-AZ (prod)</li><li>Replica auto-scaling = Aurora path (documented)</li></ul></div>
+  </div>
+</section>
+
+<section class="title">
+  <h1>Summary</h1>
+  <p>Private by default · fully in code · tested at every level · self-rolling-back pipeline</p>
+  <p style="font-size:1.25vw">Next steps: Cognito JWT auth · CodeDeploy canary / blue-green · DynamoDB connection store at scale · least-privilege DB role · pin actions by SHA</p>
+  <p style="font-size:1.1vw">README → requirement-to-implementation map · docs/01–14</p>
+</section>
+
+</div>
+<div class="footer" id="counter"></div>
+<div class="hint">← → / space to navigate · F fullscreen</div>
+<script>
+  const slides = [...document.querySelectorAll('section')];
+  let i = 0;
+  const show = (n) => {
+    i = Math.max(0, Math.min(slides.length - 1, n));
+    slides.forEach((s, k) => s.classList.toggle('active', k === i));
+    document.getElementById('counter').textContent = `${i + 1} / ${slides.length}`;
+    location.hash = i + 1;
+  };
+  document.addEventListener('keydown', (e) => {
+    if (['ArrowRight', 'PageDown', ' '].includes(e.key)) show(i + 1);
+    if (['ArrowLeft', 'PageUp'].includes(e.key)) show(i - 1);
+    if (e.key === 'f' || e.key === 'F') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  });
+  document.addEventListener('click', (e) => show(e.clientX > innerWidth / 2 ? i + 1 : i - 1));
+  show((parseInt(location.hash.slice(1)) || 1) - 1);
+</script>
+</body>
+</html>

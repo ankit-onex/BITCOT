@@ -1,0 +1,77 @@
+Resources:
+  # Failed async publisher invocations (after retries) are parked here for inspection / redrive.
+  PublisherDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: gqlapp-backend-${sls:stage}-publisher-dlq
+      MessageRetentionPeriod: 1209600   # 14 days
+      SqsManagedSseEnabled: true
+
+  # ---- Alarms on resources that only Serverless knows about (API ids, DLQ).
+  # Lambda / ECS / RDS alarms live in Terraform (infra/monitoring.tf). Same SNS topic.
+  HttpApi5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: gqlapp-${sls:stage}-httpapi-5xx
+      AlarmDescription: Public GraphQL HTTP API returning 5xx
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - { Name: ApiId, Value: { Ref: HttpApi } }
+        - { Name: Stage, Value: $default }
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: ['${ssm:/gqlapp/${sls:stage}/alarm_topic_arn}']
+      OKActions: ['${ssm:/gqlapp/${sls:stage}/alarm_topic_arn}']
+
+  HttpApiLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: gqlapp-${sls:stage}-httpapi-p95-latency
+      AlarmDescription: Public GraphQL HTTP API p95 latency > 2.5s
+      Namespace: AWS/ApiGateway
+      MetricName: Latency
+      Dimensions:
+        - { Name: ApiId, Value: { Ref: HttpApi } }
+        - { Name: Stage, Value: $default }
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 2500
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: ['${ssm:/gqlapp/${sls:stage}/alarm_topic_arn}']
+
+  PublisherDLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: gqlapp-${sls:stage}-publisher-dlq-not-empty
+      AlarmDescription: Subscription events failed delivery and are waiting in the DLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - { Name: QueueName, Value: { 'Fn::GetAtt': [PublisherDLQ, QueueName] } }
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: ['${ssm:/gqlapp/${sls:stage}/alarm_topic_arn}']
+
+# Stage-wide throttling for the public HTTP API (protects Lambda concurrency and RDS).
+extensions:
+  HttpApiStage:
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 200
+        ThrottlingRateLimit: 100
+
+Outputs:
+  PublisherDLQUrl:
+    Value: { Ref: PublisherDLQ }

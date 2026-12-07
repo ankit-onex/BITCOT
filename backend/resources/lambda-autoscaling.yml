@@ -1,0 +1,22 @@
+# Prod only: scale provisioned concurrency of the gateway between 2 and 20
+# to keep utilisation around 70% (Application Auto Scaling target tracking).
+Resources:
+  GatewayPCScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    DependsOn: GraphqlGatewayProvConcLambdaAlias
+    Properties:
+      ServiceNamespace: lambda
+      ScalableDimension: lambda:function:ProvisionedConcurrency
+      ResourceId: function:gqlapp-backend-${sls:stage}-graphqlGateway:provisioned
+      MinCapacity: 2
+      MaxCapacity: 20
+  GatewayPCScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: gateway-pc-utilization
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: { Ref: GatewayPCScalableTarget }
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 0.7
+        PredefinedMetricSpecification:
+          PredefinedMetricType: LambdaProvisionedConcurrencyUtilization

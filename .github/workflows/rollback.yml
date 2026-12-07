@@ -1,0 +1,102 @@
+# Manual, on-demand rollback (e.g. a bug found hours after a successful release).
+# Leave the target inputs empty to go back exactly one version.
+name: Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev, prod]
+        required: true
+      component:
+        type: choice
+        options: [all, backend, ecs, frontend]
+        default: all
+      backend_timestamp:
+        description: Serverless deployment timestamp (empty = previous). List with `serverless deploy list`.
+        required: false
+      ecs_task_definition:
+        description: Task definition ARN or family:revision (empty = previous revision)
+        required: false
+      frontend_sha:
+        description: Git SHA of the frontend release (empty = previous release)
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  STAGE: ${{ inputs.environment }}
+  PROJECT: gqlapp
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: '22' }
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Load hand-over values
+        run: |
+          for p in deployment_bucket frontend_bucket cloudfront_distribution_id artifacts_bucket ecs_cluster ecs_service ecs_task_family; do
+            echo "$(echo "$p" | tr a-z A-Z)=$(aws ssm get-parameter --name "/$PROJECT/$STAGE/$p" --query Parameter.Value --output text)" >> "$GITHUB_ENV"
+          done
+
+      - name: Roll back Lambda functions
+        if: inputs.component == 'all' || inputs.component == 'backend'
+        working-directory: backend
+        env:
+          TS_INPUT: ${{ inputs.backend_timestamp }}
+        run: |
+          TS="$TS_INPUT"
+          if [ -z "$TS" ]; then
+            TS=$(aws s3 ls "s3://$DEPLOYMENT_BUCKET/serverless/$PROJECT-backend/$STAGE/" | awk '{print $2}' | sort | tail -2 | head -1 | cut -d- -f1)
+          fi
+          npm ci
+          npx serverless rollback --timestamp "$TS" --stage "$STAGE" --region "$AWS_REGION"
+          echo "- Lambda -> $TS" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back ECS service
+        if: inputs.component == 'all' || inputs.component == 'ecs'
+        env:
+          TD_INPUT: ${{ inputs.ecs_task_definition }}
+        run: |
+          TD="$TD_INPUT"
+          if [ -z "$TD" ]; then
+            CUR=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --query 'services[0].taskDefinition' --output text)
+            REV=${CUR##*:}; TD="$ECS_TASK_FAMILY:$((REV-1))"
+          fi
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TD" > /dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          echo "- ECS -> $TD" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back frontend
+        if: (inputs.component == 'all' || inputs.component == 'frontend') && env.CLOUDFRONT_DISTRIBUTION_ID != 'none'
+        env:
+          SHA_INPUT: ${{ inputs.frontend_sha }}
+        run: |
+          SHA="$SHA_INPUT"
+          if [ -z "$SHA" ]; then
+            # previous release = second most recent releases/<sha>/index.html
+            SHA=$(aws s3api list-objects-v2 --bucket "$ARTIFACTS_BUCKET" --prefix releases/ \
+                  --query 'Contents[?ends_with(Key, `index.html`)].[LastModified,Key]' --output text \
+                  | sort | tail -2 | head -1 | awk '{print $2}' | cut -d/ -f2)
+          fi
+          aws s3 sync "s3://$ARTIFACTS_BUCKET/releases/$SHA/" "s3://$FRONTEND_BUCKET/" --delete
+          aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --paths "/*"
+          echo -n "$SHA" | aws s3 cp - "s3://$ARTIFACTS_BUCKET/releases/LAST_GOOD"
+          echo "- Frontend -> $SHA" >> "$GITHUB_STEP_SUMMARY"

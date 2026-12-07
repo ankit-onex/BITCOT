@@ -1,0 +1,19 @@
+server {
+  listen 80;
+  root /usr/share/nginx/html;
+
+  # Same caching rules as CloudFront in AWS
+  location /assets/ { add_header Cache-Control "public,max-age=31536000,immutable"; }
+  location = /index.html { add_header Cache-Control "no-cache"; }
+
+  # Emulates the graphqlGateway Lambda: forwards to the private server and adds the internal key
+  location = /graphql {
+    client_max_body_size 100k;
+    proxy_pass ${GRAPHQL_UPSTREAM}/graphql;
+    proxy_set_header x-internal-api-key ${INTERNAL_API_KEY};
+    proxy_set_header Host $host;
+  }
+
+  # SPA fallback (CloudFront 403/404 -> index.html)
+  location / { try_files $uri /index.html; }
+}

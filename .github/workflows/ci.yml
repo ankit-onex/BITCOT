@@ -1,0 +1,127 @@
+# Continuous Integration: runs on every pull request / push and is reused as the
+# quality gate in front of every deployment (deploy.yml -> workflow_call).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main] # main is covered by deploy.yml, which calls this workflow
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+
+jobs:
+  graphql-server:
+    name: GraphQL server (Fargate) - lint, test, image scan
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: graphql-server } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm, cache-dependency-path: graphql-server/package-lock.json }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=high
+      - name: Build image (not pushed)
+        run: docker build -t graphql-server:ci .
+      - name: Scan image for CRITICAL/HIGH CVEs
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: graphql-server:ci
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+  backend:
+    name: Lambda functions - lint, test, bundle
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm, cache-dependency-path: backend/package-lock.json }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run bundle:check
+      - run: npm audit --omit=dev --audit-level=high
+
+  frontend:
+    name: React frontend - lint, test, build
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: '${{ env.NODE_VERSION }}', cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  integration:
+    name: Integration tests (docker-compose + real Postgres)
+    runs-on: ubuntu-latest
+    needs: [graphql-server, backend]
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker compose up -d --build --wait graphql-server
+      - run: ./scripts/integration-test.sh http://localhost:4000
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v
+
+  terraform:
+    name: Terraform - fmt, validate, security scan
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: infra } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.10.5 }
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - name: Checkov IaC scan (report only)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra
+          framework: terraform
+          soft_fail: true
+          quiet: true
+
+  terraform-plan:
+    name: Terraform plan (dev) on pull requests
+    if: github.event_name == 'pull_request' && vars.TF_PLAN_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    needs: terraform
+    permissions:
+      contents: read
+      id-token: write   # OIDC -> read-only tf-plan role
+    defaults: { run: { working-directory: infra } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.10.5 }
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.TF_PLAN_ROLE_ARN }}
+          aws-region: ap-south-1
+      - run: terraform init -input=false -backend-config=envs/dev.s3.tfbackend -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+      - name: Plan
+        run: |
+          terraform plan -input=false -lock=false -no-color \
+            -var-file=envs/dev.tfvars \
+            -var github_repo=${{ github.repository }} \
+            -var alert_email=${{ vars.ALERT_EMAIL }} > plan.txt
+          { echo '### Terraform plan (dev)'; echo '```'; tail -c 60000 plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

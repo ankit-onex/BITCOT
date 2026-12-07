@@ -1,0 +1,40 @@
+{
+  "name": "graphql-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private Apollo GraphQL server running on ECS Fargate (queries + mutations backed by RDS PostgreSQL)",
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsx watch src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
+  },
+  "dependencies": {
+    "@apollo/server": "^5.5.4",
+    "@as-integrations/express5": "^1.1.2",
+    "@aws-sdk/client-lambda": "^3.1185.0",
+    "@aws-sdk/client-secrets-manager": "^3.1185.0",
+    "express": "^5.3.0",
+    "graphql": "^16.15.0",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.0",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@graphql-tools/utils": "12.0.4"
+  },
+  "//overrides": "GHSA-c4qx-w738-7hr3 (high): @apollo/server 5.5.4 caps @graphql-tools/utils <12.0.2; force the patched 12.0.x release. Remove once Apollo widens its range."
+}

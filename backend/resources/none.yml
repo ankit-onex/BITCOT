@@ -1,0 +1,2 @@
+# Intentionally empty: non-prod stages run without provisioned-concurrency autoscaling.
+Resources: {}

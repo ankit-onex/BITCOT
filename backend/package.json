@@ -1,0 +1,29 @@
+{
+  "name": "backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "TypeScript Lambda functions (GraphQL gateway, WebSocket subscriptions, publisher, DB migrations) deployed with Serverless Framework",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "bundle:check": "esbuild src/functions/*.ts --bundle --platform=node --target=node22 --external:@aws-sdk/* --external:pg-native --outdir=.bundle-check --log-level=warning",
+    "migrate:local": "tsx scripts/migrate-local.ts",
+    "deploy": "serverless deploy --stage ${STAGE:-dev}",
+    "package": "serverless package --stage ${STAGE:-dev}"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-apigatewaymanagementapi": "^3.1185.0",
+    "@aws-sdk/client-secrets-manager": "^3.1185.0",
+    "@types/aws-lambda": "^8.10.164",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.0",
+    "esbuild": "^0.28.2",
+    "serverless": "^4.48.0",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

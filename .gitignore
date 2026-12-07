@@ -1,0 +1,19 @@
+node_modules/
+dist/
+coverage/
+.serverless/
+.bundle-check/
+*.log
+.env
+.env.*
+!.env.example
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+plan.txt
+crash.log
+*.auto.tfvars
+*.tsbuildinfo

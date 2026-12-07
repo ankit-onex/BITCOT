@@ -1,0 +1,246 @@
+# Reusable deployment pipeline for one environment.
+#   Job 1 terraform : plan -> apply platform changes (VPC, RDS, ECS, IAM, CloudFront, alarms)
+#   Job 2 release   : backend (Serverless) -> DB migrations -> ECS (Fargate) -> smoke test
+#                     -> frontend (S3/CloudFront) -> smoke test
+#                     -> on ANY failure: automated rollback of every component already changed.
+# Auth: GitHub OIDC -> short-lived STS credentials. No AWS keys are stored in GitHub.
+name: _deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ inputs.environment }}   # never two deployments to the same env at once
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  NODE_VERSION: '22'
+  STAGE: ${{ inputs.environment }}
+  PROJECT: gqlapp
+
+jobs:
+  terraform:
+    name: Terraform apply (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    defaults: { run: { working-directory: infra } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.10.5 }
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.TF_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - run: terraform init -input=false -backend-config=envs/${STAGE}.s3.tfbackend -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+      - name: Plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -no-color -detailed-exitcode -out=tfplan \
+            -var-file=envs/${STAGE}.tfvars \
+            -var github_repo=${{ github.repository }} \
+            -var alert_email=${{ vars.ALERT_EMAIL }} > plan.txt
+          code=$?
+          set -e
+          { echo "### Terraform plan ($STAGE)"; echo '```'; tail -c 60000 plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ $code -eq 1 ]; then cat plan.txt; exit 1; fi
+          echo "changes=$([ $code -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Apply
+        if: steps.plan.outputs.changes == 'true'
+        run: terraform apply -input=false -auto-approve tfplan
+
+  release:
+    name: Release application (${{ inputs.environment }})
+    needs: terraform
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.urls.outputs.frontend_url }}
+    env:
+      SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: '${{ env.NODE_VERSION }}' }
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ------------------------------------------------------------------ context
+      - name: Load hand-over values from SSM (written by Terraform)
+        run: |
+          for p in deployment_bucket frontend_bucket cloudfront_distribution_id artifacts_bucket \
+                   ecr_repository_url ecs_cluster ecs_service ecs_task_family frontend_url; do
+            v=$(aws ssm get-parameter --name "/$PROJECT/$STAGE/$p" --query Parameter.Value --output text)
+            echo "$(echo "$p" | tr a-z A-Z)=$v" >> "$GITHUB_ENV"
+          done
+
+      - name: Record current (last known good) versions for rollback
+        run: |
+          # Serverless: newest deployment timestamp in the deployment bucket
+          PREV_SLS_TS=$(aws s3 ls "s3://$DEPLOYMENT_BUCKET/serverless/$PROJECT-backend/$STAGE/" 2>/dev/null \
+                        | awk '{print $2}' | sort | tail -1 | cut -d- -f1 || true)
+          # ECS: task definition currently serving traffic
+          PREV_TASK_DEF=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+                          --query 'services[0].taskDefinition' --output text)
+          # Frontend: git SHA of the release currently live
+          PREV_FRONTEND_SHA=$(aws s3 cp "s3://$ARTIFACTS_BUCKET/releases/LAST_GOOD" - 2>/dev/null || true)
+          echo "PREV_SLS_TS=$PREV_SLS_TS" >> "$GITHUB_ENV"
+          echo "PREV_TASK_DEF=$PREV_TASK_DEF" >> "$GITHUB_ENV"
+          echo "PREV_FRONTEND_SHA=$PREV_FRONTEND_SHA" >> "$GITHUB_ENV"
+          { echo "### Rollback targets"; echo "- Serverless timestamp: \`${PREV_SLS_TS:-none}\`";
+            echo "- ECS task definition: \`$PREV_TASK_DEF\`"; echo "- Frontend release: \`${PREV_FRONTEND_SHA:-none}\`"; } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------ 1. backend (Lambda)
+      - name: Deploy Lambda functions (Serverless Framework)
+        id: backend
+        working-directory: backend
+        run: |
+          npm ci
+          npx serverless deploy --stage "$STAGE" --region "$AWS_REGION" --conceal
+          # CloudFormation already rolls the stack back by itself if the update fails.
+
+      - name: Run database migrations (migrate Lambda inside the VPC)
+        id: migrate
+        run: |
+          aws lambda invoke --function-name "$PROJECT-backend-$STAGE-migrate" \
+            --cli-read-timeout 150 out.json > meta.json
+          cat out.json
+          if jq -e '.FunctionError' meta.json > /dev/null; then echo "Migration failed"; exit 1; fi
+
+      - name: Resolve API endpoints
+        id: urls
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$PROJECT-backend-$STAGE" \
+                  --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          echo "API_URL=$(out HttpApiUrl)" >> "$GITHUB_ENV"
+          echo "WS_URL=$(out ServiceEndpointWebsocket)" >> "$GITHUB_ENV"
+          echo "frontend_url=$FRONTEND_URL" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------ 2. GraphQL server (ECS Fargate)
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push image (linux/arm64, tag = git SHA, immutable)
+        uses: docker/build-push-action@v6
+        with:
+          context: graphql-server
+          platforms: linux/arm64
+          push: true
+          tags: ${{ env.ECR_REPOSITORY_URL }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+
+      - name: Render task definition with the new image
+        run: |
+          aws ecs describe-task-definition --task-definition "$ECS_TASK_FAMILY" --query taskDefinition > td.json
+          jq --arg img "$ECR_REPOSITORY_URL:$SHA" --arg v "$SHA" '
+            .containerDefinitions[0].image = $img
+            | .containerDefinitions[0].environment |= (map(select(.name != "APP_VERSION")) + [{name:"APP_VERSION", value:$v}])
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+          ' td.json > td-new.json
+
+      - name: Deploy to ECS (rolling, circuit breaker + alarm rollback)
+        id: ecs
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: td-new.json
+          cluster: ${{ env.ECS_CLUSTER }}
+          service: ${{ env.ECS_SERVICE }}
+          wait-for-service-stability: true
+          wait-for-minutes: 15
+
+      - name: Verify ECS did not auto-rollback
+        run: |
+          read -r td state <<<"$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].deployments[?status==`PRIMARY`]|[0].[taskDefinition,rolloutState]' --output text)"
+          echo "primary=$td state=$state expected=${{ steps.ecs.outputs.task-definition-arn }}"
+          [ "$td" = "${{ steps.ecs.outputs.task-definition-arn }}" ] && [ "$state" = "COMPLETED" ]
+
+      - name: Smoke test API (Lambda -> Fargate -> RDS)
+        run: |
+          if [ "$STAGE" = "prod" ]; then export SMOKE_ONLY=1; fi
+          for i in 1 2 3; do ./scripts/integration-test.sh "$API_URL" && exit 0; sleep 10; done; exit 1
+
+      # ------------------------------------------------------------------ 3. frontend (S3 + CloudFront)
+      # Skipped while enable_cloudfront = false (SSM cloudfront_distribution_id = "none").
+      - name: Build React app
+        if: env.CLOUDFRONT_DISTRIBUTION_ID != 'none'
+        working-directory: frontend
+        env:
+          VITE_GRAPHQL_URL: ${{ env.API_URL }}/graphql
+          VITE_WS_URL: ${{ env.WS_URL }}
+        run: npm ci && npm run build
+
+      - name: Publish frontend
+        id: frontend
+        if: env.CLOUDFRONT_DISTRIBUTION_ID != 'none'
+        working-directory: frontend
+        run: |
+          # 1) immutable copy of this build for instant rollbacks
+          aws s3 sync dist "s3://$ARTIFACTS_BUCKET/releases/$SHA/" --delete
+          # 2) new hashed assets first (cache 1 year - file names change on every build)
+          aws s3 sync dist "s3://$FRONTEND_BUCKET/" --exclude index.html \
+            --cache-control "public,max-age=31536000,immutable"
+          # 3) then index.html (always revalidated) -> switches users to the new release atomically
+          aws s3 cp dist/index.html "s3://$FRONTEND_BUCKET/index.html" \
+            --cache-control "no-cache,no-store,must-revalidate" --content-type text/html
+          # 4) finally remove assets no longer referenced
+          aws s3 sync dist "s3://$FRONTEND_BUCKET/" --delete --exclude index.html \
+            --cache-control "public,max-age=31536000,immutable"
+          # Only index.html needs invalidating (1 path = cheap)
+          aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --paths /index.html
+
+      - name: Smoke test frontend
+        if: env.CLOUDFRONT_DISTRIBUTION_ID != 'none'
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS "$FRONTEND_URL/" | grep -q '<div id="root">'; then echo "frontend OK"; exit 0; fi
+            sleep 10
+          done; exit 1
+
+      - name: Mark release as last known good
+        run: |
+          if [ "$CLOUDFRONT_DISTRIBUTION_ID" != "none" ]; then
+            echo -n "$SHA" | aws s3 cp - "s3://$ARTIFACTS_BUCKET/releases/LAST_GOOD"
+          else
+            echo "- Frontend skipped: CloudFront disabled (enable_cloudfront = false)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          { echo "### Released \`$SHA\` to $STAGE"; echo "- Frontend: $FRONTEND_URL"; echo "- API: $API_URL/graphql"; echo "- WebSocket: $WS_URL"; } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------------ AUTOMATED ROLLBACK
+      # Runs only if a previous step failed; each component is restored only if it was changed.
+      - name: Rollback frontend
+        if: failure() && steps.frontend.conclusion != 'skipped' && env.PREV_FRONTEND_SHA != ''
+        run: |
+          aws s3 sync "s3://$ARTIFACTS_BUCKET/releases/$PREV_FRONTEND_SHA/" "s3://$FRONTEND_BUCKET/" --delete
+          aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --paths "/*"
+          echo "- Frontend rolled back to \`$PREV_FRONTEND_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rollback ECS service
+        if: failure() && steps.ecs.conclusion != 'skipped' && env.PREV_TASK_DEF != ''
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$PREV_TASK_DEF" > /dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          echo "- ECS rolled back to \`$PREV_TASK_DEF\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rollback Lambda functions (serverless rollback)
+        if: failure() && steps.backend.conclusion == 'success' && env.PREV_SLS_TS != ''
+        working-directory: backend
+        run: |
+          npx serverless rollback --timestamp "$PREV_SLS_TS" --stage "$STAGE" --region "$AWS_REGION"
+          echo "- Lambda stack rolled back to deployment \`$PREV_SLS_TS\`" >> "$GITHUB_STEP_SUMMARY"

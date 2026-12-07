@@ -1,0 +1,128 @@
+# Serverless Framework v4 — Lambda functions for the GraphQL platform.
+# Network/IAM/data resources are owned by Terraform (infra/) and handed over through
+# SSM Parameter Store under /gqlapp/<stage>/..., so the two tools never fight over a resource.
+service: gqlapp-backend
+frameworkVersion: '4'
+
+params:
+  default:
+    logRetention: 14
+  prod:
+    logRetention: 30
+    gatewayReservedConcurrency: 200   # protects RDS + other functions from a runaway client
+    gatewayProvisionedConcurrency: 2  # no cold starts on the hot path; scaled by Application Auto Scaling
+    lambdaAutoscaling: lambda-autoscaling.yml
+
+build:
+  esbuild:
+    bundle: true
+    minify: true
+    target: node22
+    sourcemap:
+      type: linked
+      setNodeOptions: true
+    exclude:
+      - '@aws-sdk/*'   # provided by the Lambda runtime
+      - pg-native
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  architecture: arm64          # Graviton: ~20% cheaper, faster
+  region: ${opt:region, 'ap-south-1'}
+  stage: ${opt:stage, 'dev'}
+  memorySize: 256
+  timeout: 10
+  logRetentionInDays: ${param:logRetention}
+  tracing:
+    lambda: true                 # AWS X-Ray
+  deploymentBucket:
+    name: ${ssm:/gqlapp/${sls:stage}/deployment_bucket}   # versioned, encrypted, created by Terraform
+  vpc:
+    securityGroupIds:
+      - ${ssm:/gqlapp/${sls:stage}/lambda_sg_id}
+    subnetIds: ${ssm:/gqlapp/${sls:stage}/private_subnet_ids}
+  environment:
+    STAGE: ${sls:stage}
+    DB_HOST: ${ssm:/gqlapp/${sls:stage}/db_proxy_endpoint}
+    DB_NAME: ${ssm:/gqlapp/${sls:stage}/db_name}
+    DB_SECRET_ARN: ${ssm:/gqlapp/${sls:stage}/db_secret_arn}             # ARN only, value read at runtime
+    INTERNAL_API_KEY_SECRET_ARN: ${ssm:/gqlapp/${sls:stage}/internal_api_key_secret_arn}
+    GRAPHQL_UPSTREAM_URL: ${ssm:/gqlapp/${sls:stage}/graphql_internal_url}
+  httpApi:
+    cors:
+      allowedOrigins:
+        - ${ssm:/gqlapp/${sls:stage}/frontend_url}
+      allowedHeaders: [content-type]
+      allowedMethods: [POST, OPTIONS]
+      maxAge: 3600
+  websocketsApiRouteSelectionExpression: $request.body.action
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action: secretsmanager:GetSecretValue
+          Resource:
+            - ${ssm:/gqlapp/${sls:stage}/db_secret_arn}
+            - ${ssm:/gqlapp/${sls:stage}/internal_api_key_secret_arn}
+        - Effect: Allow
+          Action: execute-api:ManageConnections
+          Resource:
+            Fn::Join: ['', ['arn:aws:execute-api:', { Ref: AWS::Region }, ':', { Ref: AWS::AccountId }, ':', { Ref: WebsocketsApi }, '/${sls:stage}/POST/@connections/*']]
+        - Effect: Allow
+          Action: sqs:SendMessage
+          Resource: { 'Fn::GetAtt': [PublisherDLQ, Arn] }
+
+functions:
+  graphqlGateway:
+    handler: src/functions/graphqlGateway.handler
+    description: Public GraphQL endpoint -> private Fargate Apollo server
+    reservedConcurrency: ${param:gatewayReservedConcurrency, null}
+    provisionedConcurrency: ${param:gatewayProvisionedConcurrency, null}
+    events:
+      - httpApi:
+          method: POST
+          path: /graphql
+
+  wsConnect:
+    handler: src/functions/wsConnect.handler
+    description: WebSocket $connect -> register connection in RDS
+    events:
+      - websocket: { route: $connect }
+
+  wsDisconnect:
+    handler: src/functions/wsDisconnect.handler
+    description: WebSocket $disconnect -> remove subscriptions
+    events:
+      - websocket: { route: $disconnect }
+
+  wsMessage:
+    handler: src/functions/wsMessage.handler
+    description: GraphQL subscription subscribe/unsubscribe
+    events:
+      - websocket: { route: subscribe }
+      - websocket: { route: unsubscribe }
+      - websocket: { route: $default }
+
+  publisher:
+    handler: src/functions/publisher.handler
+    description: Fan-out of mutation events to WebSocket subscribers (invoked by Fargate)
+    timeout: 30
+    maximumRetryAttempts: 1
+    destinations:
+      onFailure:
+        type: sqs
+        arn: { 'Fn::GetAtt': [PublisherDLQ, Arn] }
+    environment:
+      WEBSOCKET_MANAGEMENT_ENDPOINT:
+        Fn::Join: ['', ['https://', { Ref: WebsocketsApi }, '.execute-api.', { Ref: AWS::Region }, '.amazonaws.com/${sls:stage}']]
+
+  migrate:
+    handler: src/functions/migrate.handler
+    description: Applies DB migrations from inside the VPC (invoked by CI/CD)
+    timeout: 120
+    reservedConcurrency: 1  # never run two migrations at once
+
+resources:
+  - ${file(resources/base.yml)}
+  - ${file(resources/${param:lambdaAutoscaling, 'none.yml'})}

@@ -1,0 +1,46 @@
+# Tear down a NON-production environment (cost control after the demo).
+name: Destroy environment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        options: [dev]
+      confirm:
+        description: Type the environment name to confirm
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  destroy:
+    if: inputs.confirm == inputs.environment
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      STAGE: ${{ inputs.environment }}
+      AWS_REGION: ap-south-1
+      SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: '22' }
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.10.5 }
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.TF_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      # Lambda ENIs live in the Terraform VPC, so the Serverless stack must go first.
+      - name: Remove Lambda stack
+        working-directory: backend
+        run: npm ci && npx serverless remove --stage "$STAGE" --region "$AWS_REGION"
+      - name: Terraform destroy
+        working-directory: infra
+        run: |
+          terraform init -input=false -backend-config=envs/${STAGE}.s3.tfbackend -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+          terraform destroy -auto-approve -input=false -var-file=envs/${STAGE}.tfvars \
+            -var github_repo=${{ github.repository }} -var alert_email=${{ vars.ALERT_EMAIL }}
